@@ -40,238 +40,14 @@ except ImportError:
     print("Warning: 'Pygments' library not found. Code syntax highlighting disabled.")
     print("Install it: pip install Pygments")
 
-from config import Config
-from audio_processor import AudioProcessor
-from gemini_processor import GeminiProcessor, pillow_available, easyocr_available
-from utils import set_display_affinity
+from src.core.config import Config
+from src.audio.processor import AudioProcessor
+from src.llm.gemini_client import GeminiProcessor, pillow_available, easyocr_available
+from src.core.utils import set_display_affinity
 
-# --- (Place this CodeWindow class definition after imports and before MainWindow) ---
-# --- (Place this CodeWindow class definition after imports and before MainWindow) ---
-class ContextDialog(QDialog):
-    """Dialog to input context or Job Description."""
-    def __init__(self, current_context, app_palette, parent=None):
-        super().__init__(parent)
-        self.app_palette = app_palette
-        self.setWindowTitle("Align Context / JD")
-        self.setGeometry(250, 250, 600, 400)
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
-        
-        self.setStyleSheet(f"""
-            QDialog {{
-                background-color: {self.app_palette['background']};
-                border: 1px solid {self.app_palette['border']};
-            }}
-            QLabel {{
-                color: {self.app_palette['foreground']};
-                font-weight: bold;
-            }}
-        """)
-        
-        layout = QVBoxLayout(self)
-        
-        # Title bar
-        title_bar_layout = QHBoxLayout()
-        title_label = QLabel("Job Description / Context")
-        title_bar_layout.addWidget(title_label)
-        title_bar_layout.addStretch()
-        
-        self.exit_button = QPushButton("✕")
-        self.exit_button.setFixedSize(30, 30)
-        self.exit_button.setStyleSheet(f"""
-            QPushButton {{
-                background-color: transparent;
-                color: #e06c75;
-                font-weight: bold;
-                font-size: 16px;
-                border: none;
-            }}
-            QPushButton:hover {{
-                background-color: rgba(224, 108, 117, 0.2);
-                border-radius: 15px;
-            }}
-        """)
-        self.exit_button.clicked.connect(self.reject)
-        title_bar_layout.addWidget(self.exit_button)
-        layout.addLayout(title_bar_layout)
-        
-        # Text input
-        self.text_input = QTextEdit()
-        self.text_input.setPlaceholderText("Paste the Job Description or specific interview context here. The LLM will prioritize this information when answering.")
-        self.text_input.setText(current_context)
-        self.text_input.setStyleSheet(f"""
-            QTextEdit {{
-                background-color: {self.app_palette['code_bg']};
-                color: {self.app_palette['foreground']};
-                border: 1px solid {self.app_palette['border']};
-                border-radius: 4px;
-                padding: 8px;
-            }}
-        """)
-        layout.addWidget(self.text_input)
-        
-        # Buttons
-        btn_layout = QHBoxLayout()
-        self.save_btn = QPushButton("Save & Align")
-        self.save_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {self.app_palette['primary']};
-                color: {self.app_palette['background']};
-                border-radius: 4px;
-                padding: 8px 16px;
-                font-weight: bold;
-            }}
-            QPushButton:hover {{
-                background-color: #729cb3;
-            }}
-        """)
-        self.save_btn.clicked.connect(self.accept)
-        
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {self.app_palette['code_bg']};
-                color: {self.app_palette['foreground']};
-                border-radius: 4px;
-                padding: 8px 16px;
-            }}
-        """)
-        self.cancel_btn.clicked.connect(self.reject)
-        
-        btn_layout.addStretch()
-        btn_layout.addWidget(self.cancel_btn)
-        btn_layout.addWidget(self.save_btn)
-        layout.addLayout(btn_layout)
-        
-        self._old_pos = None
+from src.ui.components import ContextDialog, CodeWindow
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._old_pos = event.globalPos()
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if event.buttons() == Qt.LeftButton and self._old_pos:
-            delta = QPoint(event.globalPos() - self._old_pos)
-            self.move(self.x() + delta.x(), self.y() + delta.y())
-            self._old_pos = event.globalPos()
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._old_pos = None
-        super().mouseReleaseEvent(event)
-
-    def get_context(self):
-        return self.text_input.toPlainText()
-
-class CodeWindow(QDialog):
-    """A simple window to display formatted code with stealth features."""
-    # --- MODIFIED: Added app_palette parameter ---
-    def __init__(self, app_palette, parent=None):
-        super().__init__(parent)
-        self.app_palette = app_palette # Store the palette
-        self.setWindowTitle("Generated Code")
-        self.setGeometry(200, 200, 800, 600) # Adjust position and size as needed
-
-        # --- Add Stealth Window Flags ---
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
-        # --- End Add Stealth Window Flags ---
-
-        # --- Attempt to Apply Screen Capture Protection ---
-        QTimer.singleShot(50, lambda: set_display_affinity(self, True))
-        # --- End Screen Capture Protection ---
-
-        # --- MODIFIED: Apply dark theme styling ---
-        self.setStyleSheet(f"""
-            QDialog {{
-                background-color: {self.app_palette['background']};
-                border: 1px solid {self.app_palette['border']};
-            }}
-        """)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(5, 5, 5, 5) # Optional: Add small margins
-        self.code_display = QTextEdit()
-        self.code_display.setReadOnly(True)
-        # Set font, can be customized further if needed
-        self.code_display.setFont(QFont('Consolas', 11))
-        self.code_display.setLineWrapMode(QTextEdit.WidgetWidth) # Use WidgetWidth for wrapping
-        self.code_display.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
-        self.code_display.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff) # Keep horizontal off
-
-        # --- MODIFIED: Apply dark theme styling to QTextEdit ---
-        self.code_display.setStyleSheet(f"""
-            QTextEdit {{
-                background-color: {self.app_palette['code_bg']};
-                color: {self.app_palette['foreground']};
-                border: none; /* Remove border if dialog has one */
-                padding: 10px; /* Add some padding inside the text area */
-            }}
-            QScrollBar:vertical {{
-                width: 12px;
-                background: {self.app_palette['code_bg']};
-                border-radius: 4px;
-            }}
-            QScrollBar::handle:vertical {{
-                background: {self.app_palette['scroll_handle']};
-                min-height: 20px;
-                border-radius: 4px;
-            }}
-             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
-                height: 0px; /* Hide arrows if desired */
-             }}
-             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
-                 background: none;
-             }}
-        """)
-        # --- End MODIFIED styling ---
-
-        # --- Add Mouse Dragging for Frameless Window ---
-        self._old_pos = None
-
-        layout.addWidget(self.code_display)
-        self.setLayout(layout)
-
-    def setCode(self, html_content):
-        """Sets the HTML content in the code display."""
-        # The HTML content itself should ideally contain dark theme styles
-        # (which format_gemini_response likely does via Pygments CSS)
-        self.code_display.setHtml(html_content)
-
-    # --- Mouse Event Handlers for Dragging (Unchanged) ---
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._old_pos = event.globalPos()
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if event.buttons() == Qt.LeftButton and self._old_pos:
-            delta = QPoint(event.globalPos() - self._old_pos)
-            self.move(self.x() + delta.x(), self.y() + delta.y())
-            self._old_pos = event.globalPos()
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._old_pos = None
-        super().mouseReleaseEvent(event)
-    # --- End Mouse Event Handlers ---
-
-    # --- Close Event (Unchanged) ---
-    def closeEvent(self, event):
-        """Hide the window and attempt reset affinity instead of closing."""
-        print("Hiding Code Window and resetting affinity...")
-        set_display_affinity(self, False) # Attempt to reset affinity
-        self.hide()
-        event.ignore()
-
-    # --- Force Close (Unchanged) ---
-    def forceClose(self):
-        print("Force closing Code Window and resetting affinity...")
-        set_display_affinity(self, False)
-        super(CodeWindow, self).close()
-
-# --- END OF CodeWindow CLASS DEFINITION ---
+from src.ui.components import ContextDialog, CodeWindow
 
 class MainWindow(QMainWindow):
     def __init__(self, config):
@@ -776,7 +552,7 @@ class MainWindow(QMainWindow):
             return f"{base_css}<p><b>Error formatting response:</b></p><pre><code>{escaped_text}</code></pre>"
 
 
-    # --- Processor Initialization and Connections (Unchanged) ---
+    # --- Processor Initialization and Connections ---
     def init_processors(self):
         if self.api_key_valid:
             self.gemini_processor = GeminiProcessor(self.config)
@@ -784,6 +560,9 @@ class MainWindow(QMainWindow):
             self.gemini_processor.answer_ready.connect(self.display_answer)
             self.gemini_processor.transcription_ready.connect(self.process_transcription)
             self.gemini_processor.screenshot_processing_finished.connect(self.on_screenshot_processing_finished)
+            
+            # Start the Gemini background queue immediately so it can process Context updates and Warmup even if Audio isn't listening yet.
+            self.gemini_processor.start()
         else:
             self.update_status("Ready (Gemini API key missing)")
 
@@ -801,10 +580,17 @@ class MainWindow(QMainWindow):
              self.start_button.setToolTip("Audio system initialization failed.")
 
     # --- Window Dragging Methods (Unchanged) ---
+    def cleanup_before_exit(self):
+        if self.is_listening:
+            self.stop_listening()
+        if self.gemini_processor:
+            self.gemini_processor.stop()
+            self.gemini_processor.wait()
+            
     def closeEvent(self, event):
         """Cleanly close the application."""
         print("Closing application...")
-        self.stop_listening()
+        self.cleanup_before_exit()
         event.accept()
 
     def force_exit(self):
@@ -952,8 +738,7 @@ class MainWindow(QMainWindow):
             return
         print("Starting listening...")
         try:
-            if self.gemini_processor and not self.gemini_processor.isRunning():
-                self.gemini_processor.start()
+            # Removed redundant gemini_processor.start() since it's now always running
             self.audio_level_bar.setValue(0)
             self.audio_processor.start()
             self.is_listening = True
@@ -965,12 +750,12 @@ class MainWindow(QMainWindow):
              self.is_listening = False
              self.start_button.setEnabled(True)
              self.stop_button.setEnabled(False)
+
     def stop_listening(self):
         if not self.is_listening or not self.audio_processor: return
         print("Stopping listening...")
         self.audio_processor.stop()
-        if self.gemini_processor:
-            self.gemini_processor.stop()
+        # Removed gemini_processor.stop() to keep it alive for manual input and screenshots
         self.is_listening = False
         self.start_button.setEnabled(True)
         self.stop_button.setEnabled(False)

@@ -8,8 +8,8 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QIcon
 
 # Import local modules
-from config import Config
-from main_window import MainWindow
+from src.core.config import Config
+from src.ui.main_window import MainWindow
 
 def main():
     # Enable High DPI scaling for clearer UI
