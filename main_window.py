@@ -47,6 +47,123 @@ from utils import set_display_affinity
 
 # --- (Place this CodeWindow class definition after imports and before MainWindow) ---
 # --- (Place this CodeWindow class definition after imports and before MainWindow) ---
+class ContextDialog(QDialog):
+    """Dialog to input context or Job Description."""
+    def __init__(self, current_context, app_palette, parent=None):
+        super().__init__(parent)
+        self.app_palette = app_palette
+        self.setWindowTitle("Align Context / JD")
+        self.setGeometry(250, 250, 600, 400)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        
+        self.setStyleSheet(f"""
+            QDialog {{
+                background-color: {self.app_palette['background']};
+                border: 1px solid {self.app_palette['border']};
+            }}
+            QLabel {{
+                color: {self.app_palette['foreground']};
+                font-weight: bold;
+            }}
+        """)
+        
+        layout = QVBoxLayout(self)
+        
+        # Title bar
+        title_bar_layout = QHBoxLayout()
+        title_label = QLabel("Job Description / Context")
+        title_bar_layout.addWidget(title_label)
+        title_bar_layout.addStretch()
+        
+        self.exit_button = QPushButton("✕")
+        self.exit_button.setFixedSize(30, 30)
+        self.exit_button.setStyleSheet(f"""
+            QPushButton {{
+                background-color: transparent;
+                color: #e06c75;
+                font-weight: bold;
+                font-size: 16px;
+                border: none;
+            }}
+            QPushButton:hover {{
+                background-color: rgba(224, 108, 117, 0.2);
+                border-radius: 15px;
+            }}
+        """)
+        self.exit_button.clicked.connect(self.reject)
+        title_bar_layout.addWidget(self.exit_button)
+        layout.addLayout(title_bar_layout)
+        
+        # Text input
+        self.text_input = QTextEdit()
+        self.text_input.setPlaceholderText("Paste the Job Description or specific interview context here. The LLM will prioritize this information when answering.")
+        self.text_input.setText(current_context)
+        self.text_input.setStyleSheet(f"""
+            QTextEdit {{
+                background-color: {self.app_palette['code_bg']};
+                color: {self.app_palette['foreground']};
+                border: 1px solid {self.app_palette['border']};
+                border-radius: 4px;
+                padding: 8px;
+            }}
+        """)
+        layout.addWidget(self.text_input)
+        
+        # Buttons
+        btn_layout = QHBoxLayout()
+        self.save_btn = QPushButton("Save & Align")
+        self.save_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {self.app_palette['primary']};
+                color: {self.app_palette['background']};
+                border-radius: 4px;
+                padding: 8px 16px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                background-color: #729cb3;
+            }}
+        """)
+        self.save_btn.clicked.connect(self.accept)
+        
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {self.app_palette['code_bg']};
+                color: {self.app_palette['foreground']};
+                border-radius: 4px;
+                padding: 8px 16px;
+            }}
+        """)
+        self.cancel_btn.clicked.connect(self.reject)
+        
+        btn_layout.addStretch()
+        btn_layout.addWidget(self.cancel_btn)
+        btn_layout.addWidget(self.save_btn)
+        layout.addLayout(btn_layout)
+        
+        self._old_pos = None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._old_pos = event.globalPos()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() == Qt.LeftButton and self._old_pos:
+            delta = QPoint(event.globalPos() - self._old_pos)
+            self.move(self.x() + delta.x(), self.y() + delta.y())
+            self._old_pos = event.globalPos()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._old_pos = None
+        super().mouseReleaseEvent(event)
+
+    def get_context(self):
+        return self.text_input.toPlainText()
+
 class CodeWindow(QDialog):
     """A simple window to display formatted code with stealth features."""
     # --- MODIFIED: Added app_palette parameter ---
@@ -243,6 +360,37 @@ class MainWindow(QMainWindow):
         main_layout = QVBoxLayout(central_widget)
         main_layout.setContentsMargins(12, 12, 12, 12)
         main_layout.setSpacing(8)
+        
+        # --- Custom Title Bar ---
+        title_bar_layout = QHBoxLayout()
+        title_bar_layout.setContentsMargins(0, 0, 0, 0)
+        
+        title_label = QLabel("Interviewer AI")
+        title_label.setStyleSheet(f"color: {self.app_palette['foreground']}; font-weight: bold; font-size: 14px;")
+        title_bar_layout.addWidget(title_label)
+        
+        title_bar_layout.addStretch()
+        
+        self.exit_button = QPushButton("✕")
+        self.exit_button.setFixedSize(30, 30)
+        self.exit_button.setStyleSheet(f"""
+            QPushButton {{
+                background-color: transparent;
+                color: #e06c75;
+                font-weight: bold;
+                font-size: 16px;
+                border: none;
+            }}
+            QPushButton:hover {{
+                background-color: rgba(224, 108, 117, 0.2);
+                border-radius: 15px;
+            }}
+        """)
+        self.exit_button.clicked.connect(self.force_exit)
+        title_bar_layout.addWidget(self.exit_button)
+        
+        main_layout.addLayout(title_bar_layout)
+        # ------------------------
 
         main_layout.addWidget(self.thinking_label)
         """Sets up the main window UI elements with enhanced styling"""
@@ -347,11 +495,16 @@ class MainWindow(QMainWindow):
         self.screenshot_deps_ok = pillow_available and easyocr_available
         if not self.screenshot_deps_ok:
             self.screenshot_button.setEnabled(False)
+            
+        self.context_button = QPushButton("JD / Context")
+        self.context_button.setStyleSheet(button_style.replace('code_bg', 'primary'))
+        self.context_button.clicked.connect(self.open_context_dialog)
         
         control_layout.addWidget(self.start_button)
         control_layout.addWidget(self.stop_button)
         control_layout.addWidget(self.font_button)
         control_layout.addWidget(self.screenshot_button)
+        control_layout.addWidget(self.context_button)
         control_layout.addStretch(1)
         
         # Audio level bar
@@ -648,6 +801,16 @@ class MainWindow(QMainWindow):
              self.start_button.setToolTip("Audio system initialization failed.")
 
     # --- Window Dragging Methods (Unchanged) ---
+    def closeEvent(self, event):
+        """Cleanly close the application."""
+        print("Closing application...")
+        self.stop_listening()
+        event.accept()
+
+    def force_exit(self):
+        """Called by the custom exit button."""
+        self.close()
+
     def windowMousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.old_pos = event.globalPos()
@@ -731,6 +894,18 @@ class MainWindow(QMainWindow):
             self.manual_input.clear()
         elif not self.gemini_processor:
             self.update_status("Cannot submit: Gemini processor not ready.")
+    def open_context_dialog(self):
+        current_context = ""
+        if self.gemini_processor:
+            current_context = self.gemini_processor.additional_context
+            
+        dialog = ContextDialog(current_context, self.app_palette, self)
+        if dialog.exec_() == QDialog.Accepted:
+            new_context = dialog.get_context()
+            if self.gemini_processor:
+                self.gemini_processor.update_context(new_context)
+                self.update_status("Context aligned successfully")
+
     def analyze_screenshot_text(self):
         # This method now primarily just triggers the process
         if not self.screenshot_deps_ok:

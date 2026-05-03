@@ -38,15 +38,20 @@ class GeminiProcessor(QThread):
         self.conversation_history = []
         self.ocr_reader = None
         self.last_query_was_screenshot = False
+        self.additional_context = ""
         
         self.queue = queue.Queue()
         
         # Initialize Gemini REST API
         if self.api_key and "YOUR_API_KEY" not in self.api_key:
             genai.configure(api_key=self.api_key)
-            self.model = genai.GenerativeModel(
-                model_name=self.config.GEMINI_MODEL.replace("-live-preview", "-lite-preview"), # Fallback to lite model
-                system_instruction="""
+            self._init_model()
+        else:
+            self.model = None
+            self.chat_session = None
+
+    def _init_model(self):
+        base_instruction = """
 You are a helpful AI assistant acting as a candidate in a technical interview. You will handle **three types of questions**: Coding, Low-Level Design, and General Queries. Based on the type of question, follow the appropriate strategy below:
 
 ---
@@ -91,12 +96,17 @@ You are a helpful AI assistant acting as a candidate in a technical interview. Y
 
 Just give a straightforward, friendly answer in natural language. Do not reference coding or design. Keep it short and helpful.
 """
-            )
-            # Create a chat session to maintain history
-            self.chat_session = self.model.start_chat(history=[])
+        if self.additional_context.strip():
+            system_instruction = base_instruction + "\n\n--- ADDITIONAL CONTEXT/JOB DESCRIPTION ---\nPlease align your answers with the following context:\n" + self.additional_context.strip()
         else:
-            self.model = None
-            self.chat_session = None
+            system_instruction = base_instruction
+
+        self.model = genai.GenerativeModel(
+            model_name=self.config.GEMINI_MODEL.replace("-live-preview", "-lite-preview"), # Fallback to lite model
+            system_instruction=system_instruction
+        )
+        # Create a chat session to maintain history
+        self.chat_session = self.model.start_chat(history=[])
 
     def _initialize_ocr_reader(self):
         if not easyocr_available:
@@ -152,6 +162,15 @@ Just give a straightforward, friendly answer in natural language. Do not referen
             time.sleep(0.5)
             self.queue.put(("screenshot", None))
 
+    def update_context(self, context_text):
+        """Enqueues context update."""
+        if self.is_running:
+            self.queue.put(("context", context_text))
+        elif not self.isRunning():
+            self.additional_context = context_text
+            self._init_model()
+            self.status_update.emit("Context updated.")
+
     def run(self):
         """Main thread loop for processing tasks sequentially."""
         self.is_running = True
@@ -197,13 +216,27 @@ Just give a straightforward, friendly answer in natural language. Do not referen
             elif item_type == "screenshot":
                 self._sync_ocr_screenshot()
                 
+            elif item_type == "context":
+                self.additional_context = item[1]
+                self._init_model()
+                self.status_update.emit("Context updated. Aligning LLM...")
+                # Instantly send a warmup message to lock the context into the LLM
+                self.queue.put(("warmup", "Please read the system instructions and additional context carefully. Reply with exactly '[CONTEXT_ACK]' to confirm you are aligned and ready."))
+                
+            elif item_type == "warmup":
+                text = item[1]
+                self._process_payload([text], "warmup")
+                
         self.is_running = False
         print("GeminiProcessor thread finished.")
         
     def _process_payload(self, contents, source_type):
         """Send content to Gemini and stream the response."""
         try:
-            self.status_update.emit(f"Generating answer ({source_type})...")
+            if source_type == "warmup":
+                self.status_update.emit("Warming up context...")
+            else:
+                self.status_update.emit(f"Generating answer ({source_type})...")
             
             # Send the message stream
             response = self.chat_session.send_message(
@@ -222,23 +255,28 @@ Just give a straightforward, friendly answer in natural language. Do not referen
                     break
                 
                 if chunk.text:
-                    if "[IGNORE]" in chunk.text or "You asked: \"\"" in chunk.text or "You asked: ''" in chunk.text:
-                        if not current_answer or len(current_answer) < 15:
+                    if "[IGNORE]" in chunk.text or "You asked: \"\"" in chunk.text or "You asked: ''" in chunk.text or "[CONTEXT_ACK]" in chunk.text:
+                        if not current_answer or len(current_answer) < 20:
                             is_ignored = True
                             break
                     
                     current_answer += chunk.text
                     
-                    # Prevent UI flicker if the word [IGNORE] is arriving in chunks
-                    if len(current_answer) < 15 and ("[IGNORE]".startswith(current_answer) or "You asked: \"\"".startswith(current_answer) or "You asked: ''".startswith(current_answer)):
+                    # Prevent UI flicker if the word [IGNORE] or [CONTEXT_ACK] is arriving in chunks
+                    if len(current_answer) < 20 and ("[IGNORE]".startswith(current_answer) or "[CONTEXT_ACK]".startswith(current_answer) or "You asked: \"\"".startswith(current_answer) or "You asked: ''".startswith(current_answer)):
                         continue
                         
                     # Emit updated answer
-                    self.answer_ready.emit(current_answer, 'screenshot' if source_type == 'screenshot' else 'other')
+                    if source_type != "warmup":
+                        self.answer_ready.emit(current_answer, 'screenshot' if source_type == 'screenshot' else 'other')
             
-            if is_ignored:
-                self.status_update.emit("Ignored empty audio.")
-                print("Ignored empty audio response from Gemini.")
+            if is_ignored or source_type == "warmup":
+                if source_type == "warmup":
+                    self.status_update.emit("Context fully aligned!")
+                    print("Warmup complete. Context locked.")
+                else:
+                    self.status_update.emit("Ignored empty audio.")
+                    print("Ignored empty audio response from Gemini.")
             else:
                 self.status_update.emit("Waiting for input...")
             
