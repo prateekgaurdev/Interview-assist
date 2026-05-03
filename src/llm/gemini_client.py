@@ -275,6 +275,10 @@ Just give a straightforward, friendly answer in natural language. Do not referen
                     self.status_update.emit("Context fully aligned!")
                     print("Warmup complete. Context locked.")
                 else:
+                    # Remove the useless [IGNORE] interaction from history
+                    if len(self.chat_session.history) >= 2:
+                        self.chat_session.history = self.chat_session.history[:-2]
+                        
                     self.status_update.emit("Ignored empty audio.")
                     print("Ignored empty audio response from Gemini.")
             else:

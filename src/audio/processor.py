@@ -55,6 +55,14 @@ class AudioProcessor(QThread):
                 
             chunk_size = int(sample_rate * getattr(self.config, 'CHUNK_DURATION_MS', 100) / 1000)
 
+            # Pre-calculate decimation indices for performance if downsampling is needed
+            downsample_indices = None
+            expected_audio_len = chunk_size * (2 if self.config.CHANNELS == 1 and device_index is not None and getattr(self.config, 'USE_SYSTEM_AUDIO', False) else 1)
+            # Actually, audio_data length after stereo->mono conversion will be exactly frame_count
+            if sample_rate != self.config.GEMINI_SAMPLE_RATE:
+                downsample_indices = np.round(np.arange(0, chunk_size, sample_rate / self.config.GEMINI_SAMPLE_RATE)).astype(int)
+                downsample_indices = downsample_indices[downsample_indices < chunk_size]
+
             def audio_callback(in_data, frame_count, time_info, status):
                 if in_data:
                     # Convert bytes to numpy float32 array
@@ -66,10 +74,13 @@ class AudioProcessor(QThread):
 
                     # Downsample to 16000Hz if needed
                     if sample_rate != self.config.GEMINI_SAMPLE_RATE:
-                        # Simple naive decimation/interpolation for speed (librosa is too slow for realtime callbacks)
-                        indices = np.round(np.arange(0, len(audio_data), sample_rate / self.config.GEMINI_SAMPLE_RATE)).astype(int)
-                        indices = indices[indices < len(audio_data)]
-                        audio_data = audio_data[indices]
+                        # Use precalculated indices if size matches, else fallback
+                        if downsample_indices is not None and len(audio_data) == chunk_size:
+                            audio_data = audio_data[downsample_indices]
+                        else:
+                            indices = np.round(np.arange(0, len(audio_data), sample_rate / self.config.GEMINI_SAMPLE_RATE)).astype(int)
+                            indices = indices[indices < len(audio_data)]
+                            audio_data = audio_data[indices]
 
                     # Calculate level for UI
                     level = np.abs(audio_data).mean()
