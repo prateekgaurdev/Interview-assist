@@ -6,12 +6,15 @@ load_dotenv()
 
 class Config:
     # Audio Settings
-    AUDIO_DEVICE_ID = None  # Let sounddevice auto-select
-    SAMPLE_RATE = 16000
+    USE_SYSTEM_AUDIO = True      # Capture computer's internal audio instead of microphone
+    AUDIO_DEVICE_ID = None       # Let processor auto-select
+    
+    # Gemini requires 16000Hz PCM
+    GEMINI_SAMPLE_RATE = 16000
     CHANNELS = 1
     CHUNK_DURATION_MS = 100
-    CHUNK_SIZE = int(SAMPLE_RATE * CHUNK_DURATION_MS / 1000)
-    AMPLITUDE_THRESHOLD = 0.04  # Increased to 0.04 to safely ignore 1-3% background noise
+    
+    AMPLITUDE_THRESHOLD = 0.04  # Increased to 0.04 to safely ignore background noise
     SILENCE_THRESHOLD = 2.0      # Silence duration to consider speech finished
     MIN_SPEECH_LENGTH = 0.3      # Minimum length of valid speech
 

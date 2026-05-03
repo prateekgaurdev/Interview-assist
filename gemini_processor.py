@@ -183,12 +183,12 @@ Just give a straightforward, friendly answer in natural language. Do not referen
                     with wave.open(wav_io, 'wb') as wf:
                         wf.setnchannels(self.config.CHANNELS)
                         wf.setsampwidth(2) # 16-bit
-                        wf.setframerate(self.config.SAMPLE_RATE)
+                        wf.setframerate(self.config.GEMINI_SAMPLE_RATE)
                         wf.writeframes(pcm_bytes)
                     
                     wav_bytes = wav_io.getvalue()
                     
-                    self._process_payload([{"mime_type": "audio/wav", "data": wav_bytes}, "Transcribe the audio I just spoke, and then answer my question. Begin your response by quoting what I said (e.g. 'You asked: ...')"], "audio")
+                    self._process_payload([{"mime_type": "audio/wav", "data": wav_bytes}, "Transcribe the audio I just spoke, and then answer my question. Begin your response by quoting what I said (e.g. 'You asked: ...'). IF the audio contains no discernible speech, is just silence/noise, or you cannot understand the audio clearly, you MUST reply with EXACTLY the word '[IGNORE]' and nothing else. DO NOT apologize, DO NOT say 'I cannot understand', DO NOT ask me to repeat it. ONLY output '[IGNORE]' if you cannot hear a clear question."], "audio")
                 
             elif item_type == "text":
                 text = item[1]
@@ -216,21 +216,31 @@ Just give a straightforward, friendly answer in natural language. Do not referen
             )
             
             current_answer = ""
+            is_ignored = False
             for chunk in response:
                 if not self.is_running:
                     break
                 
-                # Check for interrupted
-                if hasattr(chunk, 'prompt_feedback') and chunk.prompt_feedback:
-                    # In extreme cases, a prompt might be blocked.
-                    pass
-                
                 if chunk.text:
+                    if "[IGNORE]" in chunk.text or "You asked: \"\"" in chunk.text or "You asked: ''" in chunk.text:
+                        if not current_answer or len(current_answer) < 15:
+                            is_ignored = True
+                            break
+                    
                     current_answer += chunk.text
+                    
+                    # Prevent UI flicker if the word [IGNORE] is arriving in chunks
+                    if len(current_answer) < 15 and ("[IGNORE]".startswith(current_answer) or "You asked: \"\"".startswith(current_answer) or "You asked: ''".startswith(current_answer)):
+                        continue
+                        
                     # Emit updated answer
                     self.answer_ready.emit(current_answer, 'screenshot' if source_type == 'screenshot' else 'other')
             
-            self.status_update.emit("Waiting for input...")
+            if is_ignored:
+                self.status_update.emit("Ignored empty audio.")
+                print("Ignored empty audio response from Gemini.")
+            else:
+                self.status_update.emit("Waiting for input...")
             
         except Exception as e:
             error_msg = f"Gemini API Error: {str(e)}"
