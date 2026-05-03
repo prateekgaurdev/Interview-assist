@@ -168,6 +168,13 @@ class MainWindow(QMainWindow):
         self.thinking_label = QLabel(self)
         self.thinking_label.setAlignment(Qt.AlignCenter)
         self.api_key_valid = self.config.API_KEY and "YOUR_API_KEY" not in self.config.API_KEY
+        
+        # Debounce timer for answer streaming
+        self.answer_update_timer = QTimer()
+        self.answer_update_timer.setSingleShot(True)
+        self.answer_update_timer.timeout.connect(self._render_current_answer)
+        self.pending_answer_html = ""
+        self.pending_answer_source = ""
 
         # Initialize theme colors
         self.app_palette = {
@@ -216,21 +223,9 @@ class MainWindow(QMainWindow):
         self.thinking_animation.stop()
         self.thinking_label.hide()
         
-    def display_answer(self, answer):
-        self._show_thinking_animation()
-        QTimer.singleShot(random.randint(1000, 2500), lambda: 
-            self._type_answer(answer))
-            
-    def _type_answer(self, answer):
-        self._hide_thinking_animation()
-        self.answer_text.clear()
-        full_answer = ""
-        for word in answer.split():
-            full_answer += word + " "
-            delay = random.randint(50, 150)
-            QTimer.singleShot(delay, lambda w=full_answer: 
-                self.answer_text.setText(w))
-            time.sleep(0.001 * delay)
+    def display_answer_legacy(self, answer):
+        pass # Replaced by the streaming display_answer below
+
     def initUI(self):
          # Add animation to layout
 
@@ -634,6 +629,7 @@ class MainWindow(QMainWindow):
             self.gemini_processor = GeminiProcessor(self.config)
             self.gemini_processor.status_update.connect(self.update_status)
             self.gemini_processor.answer_ready.connect(self.display_answer)
+            self.gemini_processor.transcription_ready.connect(self.process_transcription)
             self.gemini_processor.screenshot_processing_finished.connect(self.on_screenshot_processing_finished)
         else:
             self.update_status("Ready (Gemini API key missing)")
@@ -643,11 +639,8 @@ class MainWindow(QMainWindow):
             self.audio_processor.status_update.connect(self.update_status)
             self.audio_processor.audio_level.connect(self.update_audio_level)
             if self.gemini_processor:
-                self.audio_processor.transcription_ready.connect(self.process_transcription)
-            else:
-                 self.audio_processor.transcription_ready.connect(
-                     lambda text: self.transcription_text.setText(f"[Detected - Gemini Disabled]:\n{text}")
-                 )
+                # Connect raw audio chunk straight to Gemini Live WebSocket sender
+                self.audio_processor.audio_completed.connect(self.gemini_processor.receive_audio_chunk)
         except Exception as e:
              print(f"Failed to initialize Audio Processor: {e}")
              self.update_status(f"Error initializing audio: {e}")
@@ -784,6 +777,8 @@ class MainWindow(QMainWindow):
             return
         print("Starting listening...")
         try:
+            if self.gemini_processor and not self.gemini_processor.isRunning():
+                self.gemini_processor.start()
             self.audio_level_bar.setValue(0)
             self.audio_processor.start()
             self.is_listening = True
@@ -799,6 +794,8 @@ class MainWindow(QMainWindow):
         if not self.is_listening or not self.audio_processor: return
         print("Stopping listening...")
         self.audio_processor.stop()
+        if self.gemini_processor:
+            self.gemini_processor.stop()
         self.is_listening = False
         self.start_button.setEnabled(True)
         self.stop_button.setEnabled(False)
@@ -809,56 +806,67 @@ class MainWindow(QMainWindow):
     def update_audio_level(self, level):
         self.audio_level_bar.setValue(int(level))
     def process_transcription(self, text):
-        self.transcription_text.setText(text)
-        if self.gemini_processor:
-            self.gemini_processor.process_text_query(text)
+        self.transcription_text.setText(f"[User / Input]:\n{text}")
+        # Note: We NO LONGER call self.gemini_processor.process_text_query(text) here
+        # Because the audio was ALREADY streamed to Gemini Live natively. 
+        # Calling process_text_query would double-send the prompt.
 
     # --- Modified display_answer ---
     def display_answer(self, answer, source):
-        """Displays the answer in the appropriate window based on the source."""
+        """Buffers the answer to prevent UI freeze and starts a render timer."""
         if not answer:
-            # Clear appropriate window? Maybe only main one.
             self.answer_text.clear()
             return
-
+            
         # Format the raw answer text using the helper function
-        html_content = self.format_gemini_response(answer)
-
-        # --- Logic to display based on source ---
-        if source == 'screenshot':
-            print("Displaying answer in Code Window")
-            # Create code window if it doesn't exist
-            if self.code_window is None:
-                self.code_window = CodeWindow(self.app_palette, self) # Pass self as parent if needed
-            # Set code and show the window
-            self.code_window.setCode(html_content)
-            self.code_window.show()
-            self.code_window.raise_() # Bring window to front
-            self.code_window.activateWindow()
-        else: # Source is 'other' (voice, manual, error)
-            print("Displaying answer in Main Window")
-            self.answer_text.setHtml(html_content)
-        # --- End display logic ---
-
-        # Add to history combo box regardless of where it was displayed
-        # (Assuming history is based on the raw answer text and last question)
+        self.pending_answer_html = self.format_gemini_response(answer)
+        self.pending_answer_source = source
+        
+        # Debounce the UI render to 100ms
+        if not self.answer_update_timer.isActive():
+            self.answer_update_timer.start(100)
+            
+        # We also need to add it to history, but we should do that ONLY 
+        # when the turn is fully complete. Since we don't know that here, 
+        # we update the combo box if it's the last history item.
         if self.gemini_processor:
             history = self.gemini_processor.get_history()
             if history:
                 last_item = history[-1]
-                # Check if the *raw* answer matches the last history item's answer
                 if "question" in last_item and last_item.get("answer") == answer:
                     question = last_item["question"]
                     timestamp = datetime.now().strftime("%H:%M")
                     display_question = question[:40].replace('\n', ' ') + ('...' if len(question) > 40 else '')
                     history_item_text = f"{timestamp}: {display_question}"
-                    # Check if this exact item text isn't already the last item
+                    
                     is_new_history = True
                     if self.history_combo.count() > 0:
                         if self.history_combo.itemText(self.history_combo.count() - 1) == history_item_text:
                             is_new_history = False
                     if is_new_history:
                          self.history_combo.addItem(history_item_text)
+
+    def _render_current_answer(self):
+        """Actually renders the HTML to the UI to avoid flickering."""
+        source = self.pending_answer_source
+        html_content = self.pending_answer_html
+        
+        if source == 'screenshot':
+            if self.code_window is None:
+                self.code_window = CodeWindow(self.app_palette, self)
+            self.code_window.setCode(html_content)
+            self.code_window.show()
+            self.code_window.raise_()
+            self.code_window.activateWindow()
+        else:
+            # Maintain scroll to bottom
+            scrollbar = self.answer_text.verticalScrollBar()
+            is_at_bottom = scrollbar.value() >= scrollbar.maximum() - 10
+            
+            self.answer_text.setHtml(html_content)
+            
+            if is_at_bottom:
+                scrollbar.setValue(scrollbar.maximum())
 
     # --- End Modified display_answer ---
 

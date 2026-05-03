@@ -1,11 +1,11 @@
-# gemini_processor.py
-
 import time
 import queue
 import io
-import numpy as np # Needed for easyocr image conversion
+import os
+import wave
+import numpy as np
+from PyQt5.QtCore import QThread, pyqtSignal
 import google.generativeai as genai
-from PyQt5.QtCore import QThread, pyqtSignal, QObject # Added QObject for potential future use
 
 # --- Check and Import Optional Dependencies ---
 try:
@@ -15,7 +15,6 @@ except ImportError:
     print("Warning: Pillow library not found. Screenshot feature disabled.")
     pillow_available = False
 
-# --- Reinstate easyocr check ---
 try:
     import easyocr
     easyocr_available = True
@@ -23,78 +22,31 @@ except ImportError:
     print("Warning: easyocr library not found. Screenshot text extraction disabled.")
     easyocr_available = False
 
-# --- Constants for Query Types ---
-TEXT_QUERY = 1
-SCREENSHOT_EXTRACT_TEXT_QUERY = 2
-
 class GeminiProcessor(QThread):
-    # --- Modified answer_ready signal ---
     # answer_text, answer_source ('screenshot' or 'other')
     answer_ready = pyqtSignal(str, str)
-    # --- End modification ---
+    # emitted when the server transcribed our audio
+    transcription_ready = pyqtSignal(str)
     status_update = pyqtSignal(str)
-    # Passes extracted text or error status string
     screenshot_processing_finished = pyqtSignal(str)
 
     def __init__(self, config):
         super().__init__()
         self.config = config
         self.api_key = config.API_KEY
-        self.query_queue = queue.Queue()
         self.is_running = False
         self.conversation_history = []
-        self.chat = None
-        self.model = None
-        self.ocr_reader = None # Initialize lazily
-        self.last_query_was_screenshot = False # Add flag
-        self._setup_gemini()
-
-    def _initialize_ocr_reader(self):
-        """Initializes the EasyOCR reader if not already done."""
-        if not easyocr_available:
-            self.status_update.emit("OCR Error: easyocr library not available.")
-            return False
-        if self.ocr_reader is None:
-            try:
-                self.status_update.emit("Initializing OCR engine (one-time setup)...")
-                # Use GPU if available (default), otherwise CPU
-                self.ocr_reader = easyocr.Reader(self.config.OCR_LANGUAGES, gpu=True)
-                self.status_update.emit("OCR engine ready.")
-                return True
-            except Exception as e:
-                try:
-                    print(f"GPU OCR init failed ({e}), trying CPU...")
-                    self.status_update.emit("Initializing OCR engine (CPU)...")
-                    self.ocr_reader = easyocr.Reader(self.config.OCR_LANGUAGES, gpu=False)
-                    self.status_update.emit("OCR engine ready (CPU).")
-                    return True
-                except Exception as cpu_e:
-                    error_msg = f"Failed to initialize OCR engine: {cpu_e}"
-                    self.status_update.emit(error_msg)
-                    print(error_msg)
-                    self.ocr_reader = None
-                    return False
-        return True
-
-    def _setup_gemini(self):
-        """Configures the Gemini client and chat session with coding focus."""
-        if not self.api_key or "YOUR_API_KEY" in self.api_key:
-             self.status_update.emit("Error: Gemini API Key missing or invalid in config.")
-             print("Error: Gemini API Key missing or invalid in config.")
-             self.model = None
-             self.chat = None
-             return
-
-        try:
+        self.ocr_reader = None
+        self.last_query_was_screenshot = False
+        
+        self.queue = queue.Queue()
+        
+        # Initialize Gemini REST API
+        if self.api_key and "YOUR_API_KEY" not in self.api_key:
             genai.configure(api_key=self.api_key)
-            self.model = genai.GenerativeModel(model_name=self.config.GEMINI_MODEL)
-
-            # Using the previous system prompt focusing on coding interview answers
-            initial_history = [
-    {
-        "role": "user",
-        "parts": [
-            """
+            self.model = genai.GenerativeModel(
+                model_name=self.config.GEMINI_MODEL.replace("-live-preview", "-lite-preview"), # Fallback to lite model
+                system_instruction="""
 You are a helpful AI assistant acting as a candidate in a technical interview. You will handle **three types of questions**: Coding, Low-Level Design, and General Queries. Based on the type of question, follow the appropriate strategy below:
 
 ---
@@ -138,219 +90,215 @@ You are a helpful AI assistant acting as a candidate in a technical interview. Y
 🔹 **3. If the question is General (non-technical):**
 
 Just give a straightforward, friendly answer in natural language. Do not reference coding or design. Keep it short and helpful.
-
----
-
-Based on the question type, switch your tone and structure automatically. Keep everything clear, interview-friendly, and well-explained.
-            """
-        ]
-    },
-    {
-        "role": "model",
-        "parts": [
-            "Understood. I will automatically detect the question type—coding, low-level design, or general—and respond using the appropriate expert structure while keeping the tone clear, conversational, and easy to follow."
-        ]
-    }
-]
-
-
-            self.chat = self.model.start_chat(history=initial_history)
-            self.status_update.emit("Gemini Ready")
-            print("Gemini Processor Initialized and Ready (OCR Coding Focus).")
-        except Exception as e:
-            self.status_update.emit(f"Gemini Setup Error: {str(e)}")
-            print(f"Gemini setup error: {e}")
+"""
+            )
+            # Create a chat session to maintain history
+            self.chat_session = self.model.start_chat(history=[])
+        else:
             self.model = None
-            self.chat = None
+            self.chat_session = None
+
+    def _initialize_ocr_reader(self):
+        if not easyocr_available:
+            self.status_update.emit("OCR Error: easyocr library not available.")
+            return False
+        if self.ocr_reader is None:
+            try:
+                self.status_update.emit("Initializing OCR engine (one-time setup)...")
+                self.ocr_reader = easyocr.Reader(self.config.OCR_LANGUAGES, gpu=True)
+                self.status_update.emit("OCR engine ready.")
+                return True
+            except Exception as e:
+                try:
+                    print(f"GPU OCR init failed ({e}), trying CPU...")
+                    self.status_update.emit("Initializing OCR engine (CPU)...")
+                    self.ocr_reader = easyocr.Reader(self.config.OCR_LANGUAGES, gpu=False)
+                    self.status_update.emit("OCR engine ready (CPU).")
+                    return True
+                except Exception as cpu_e:
+                    error_msg = f"Failed to initialize OCR engine: {cpu_e}"
+                    self.status_update.emit(error_msg)
+                    print(error_msg)
+                    self.ocr_reader = None
+                    return False
+        return True
+
+    def receive_audio_chunk(self, pcm_bytes):
+        """Called by AudioProcessor signal to enqueue raw audio."""
+        if self.is_running:
+            self.queue.put(("audio", pcm_bytes))
 
     def process_text_query(self, query):
-        """Adds a text query (from voice or manual) to the processing queue."""
+        """Enqueues manual text input."""
         if not query.strip(): return
-        if not self.chat:
-            self.status_update.emit("Gemini not ready (check API key/setup).")
-            return
-        # Flag that this is NOT from a screenshot initially
-        # This will be read when _handle_text_query runs for this item
-        # self.last_query_was_screenshot = False # Flag reset happens in run loop *after* use
-        self.query_queue.put((TEXT_QUERY, query))
-        if not self.isRunning(): self.start()
+        if self.is_running:
+            self.queue.put(("text", query, False))
+        elif not self.isRunning():
+            self.start()
+            time.sleep(0.5)
+            self.queue.put(("text", query, False))
 
     def process_screenshot_request(self):
-        """Adds a screenshot OCR request to the queue."""
-        if not pillow_available:
-             self.status_update.emit("Screenshot Error: Pillow library not available.")
-             self.screenshot_processing_finished.emit("[Error: Pillow Missing]")
-             return
-        if not easyocr_available:
-             self.status_update.emit("OCR Error: easyocr library not available.")
-             self.screenshot_processing_finished.emit("[Error: EasyOCR Missing]")
-             return
-        if not self.chat:
-             self.status_update.emit("Gemini chat not ready.")
-             self.screenshot_processing_finished.emit("[Error: Gemini Chat Missing]")
-             return
-
-        # Flag that the NEXT text query will be from a screenshot
-        self.last_query_was_screenshot = True # Set flag before putting screenshot task
-        self.query_queue.put((SCREENSHOT_EXTRACT_TEXT_QUERY, None))
-        if not self.isRunning(): self.start()
+        """Takes screenshot OCR"""
+        if not pillow_available or not easyocr_available:
+            self.status_update.emit("OCR dependencies missing.")
+            self.screenshot_processing_finished.emit("[Error: Missing OCR deps]")
+            return
+        
+        if self.is_running:
+            self.queue.put(("screenshot", None))
+        elif not self.isRunning():
+            self.start()
+            time.sleep(0.5)
+            self.queue.put(("screenshot", None))
 
     def run(self):
-        """Main processing loop."""
+        """Main thread loop for processing tasks sequentially."""
         self.is_running = True
-        print("GeminiProcessor thread started.")
-        # Track if the text query being processed originated from a screenshot request
-        processing_screenshot_text = False
+        
+        if not self.model or not self.chat_session:
+             self.status_update.emit("Error: Gemini API Key missing or invalid in config.")
+             self.is_running = False
+             return
+             
+        self.status_update.emit("Gemini Connected (REST API)")
+        
         while self.is_running:
             try:
-                query_type, data = self.query_queue.get(timeout=0.2)
-
-                if query_type is None: break # Signal to stop
-                if not self.is_running: break # Check flag again after potential wait
-
-                if query_type == TEXT_QUERY:
-                    # Handle the text query, passing the flag
-                    self._handle_text_query(data, processing_screenshot_text)
-                    # Reset the flag *after* processing the text it applied to
-                    processing_screenshot_text = False
-                elif query_type == SCREENSHOT_EXTRACT_TEXT_QUERY:
-                    # Set the flag *before* handling the screenshot request
-                    # This flag will be used when the resulting TEXT_QUERY is processed
-                    processing_screenshot_text = True
-                    self._handle_screenshot_ocr_request()
-                else:
-                    print(f"Warning: Unknown query type received: {query_type}")
-
+                # Wait for next item in queue, timeout to check is_running flag
+                item = self.queue.get(timeout=0.5)
             except queue.Empty:
-                continue # No items, loop again
-            except Exception as e:
-                 print(f"Gemini run loop error: {e}")
-                 self.status_update.emit(f"Error: {e}")
-                 # Reset flag on error? Maybe safer.
-                 processing_screenshot_text = False
-                 time.sleep(0.1) # Prevent tight loop on continuous error
-
+                continue
+                
+            item_type = item[0]
+            
+            if item_type == "stop":
+                break
+                
+            elif item_type == "audio":
+                pcm_bytes = item[1]
+                if len(pcm_bytes) > 0:
+                    # Convert raw PCM to WAV in memory
+                    wav_io = io.BytesIO()
+                    with wave.open(wav_io, 'wb') as wf:
+                        wf.setnchannels(self.config.CHANNELS)
+                        wf.setsampwidth(2) # 16-bit
+                        wf.setframerate(self.config.SAMPLE_RATE)
+                        wf.writeframes(pcm_bytes)
+                    
+                    wav_bytes = wav_io.getvalue()
+                    
+                    self._process_payload([{"mime_type": "audio/wav", "data": wav_bytes}, "Transcribe the audio I just spoke, and then answer my question. Begin your response by quoting what I said (e.g. 'You asked: ...')"], "audio")
+                
+            elif item_type == "text":
+                text = item[1]
+                self._process_payload([text], "text")
+                
+            elif item_type == "screenshot":
+                self._sync_ocr_screenshot()
+                
         self.is_running = False
         print("GeminiProcessor thread finished.")
-
-    def _handle_text_query(self, query, came_from_screenshot):
-        """Sends text query to Gemini and signals answer with source."""
-        if not self.chat:
-            self.status_update.emit("Gemini chat not ready.")
-            # Maybe emit an error answer?
-            self.answer_ready.emit("Error: Gemini chat not ready.", 'other')
-            return
-
-        clean_query = query.strip()
-        if not clean_query: return # Don't process empty queries
-
-        self.status_update.emit("Processing text / Generating answer...")
+        
+    def _process_payload(self, contents, source_type):
+        """Send content to Gemini and stream the response."""
         try:
-            # Send the text directly. The system prompt guides Gemini.
-            response = self.chat.send_message(clean_query)
-            answer = response.text
-
-            # Determine the source for the signal based on the flag passed from run()
-            answer_source = 'screenshot' if came_from_screenshot else 'other'
-
-            # Add to internal history (question origin doesn't matter here)
-            # Use the original query text for history, not just the answer
-            self.conversation_history.append({"question": clean_query, "answer": answer})
-
-            # --- Emit signal with answer AND source ---
-            self.answer_ready.emit(answer, answer_source)
-            # --- End modification ---
-
-            self.status_update.emit("Answer generated")
-
+            self.status_update.emit(f"Generating answer ({source_type})...")
+            
+            # Send the message stream
+            response = self.chat_session.send_message(
+                contents,
+                stream=True,
+                generation_config=genai.types.GenerationConfig(
+                    max_output_tokens=self.config.MAX_OUTPUT_TOKENS,
+                    temperature=self.config.TEMPERATURE,
+                )
+            )
+            
+            current_answer = ""
+            for chunk in response:
+                if not self.is_running:
+                    break
+                
+                # Check for interrupted
+                if hasattr(chunk, 'prompt_feedback') and chunk.prompt_feedback:
+                    # In extreme cases, a prompt might be blocked.
+                    pass
+                
+                if chunk.text:
+                    current_answer += chunk.text
+                    # Emit updated answer
+                    self.answer_ready.emit(current_answer, 'screenshot' if source_type == 'screenshot' else 'other')
+            
+            self.status_update.emit("Waiting for input...")
+            
         except Exception as e:
-            error_msg = f"Gemini text processing error: {str(e)}"
-            self.status_update.emit(error_msg)
-            # Emit the error message with 'other' source type
-            self.answer_ready.emit(f"⚠️ {error_msg}", 'other')
+            error_msg = f"Gemini API Error: {str(e)}"
             print(error_msg)
+            self.answer_ready.emit(f"**Error:** {error_msg}", "other")
+            self.status_update.emit("Ready")
 
-    def _handle_screenshot_ocr_request(self):
-        """Takes screenshot, performs OCR, and enqueues extracted text."""
-        extracted_text_for_signal = "[OCR Error]" # Default status for finish signal
+    def _sync_ocr_screenshot(self):
+        """Takes screenshot, performs OCR, returns text."""
+        self.status_update.emit("Processing screenshot...")
+        
+        # Check dependencies
+        if not pillow_available or not easyocr_available:
+            self.status_update.emit("OCR dependencies missing.")
+            self.screenshot_processing_finished.emit("[Error: Missing OCR deps]")
+            return None
+            
         try:
-            if not self._initialize_ocr_reader():
-                # Error message already emitted by initializer
-                self.screenshot_processing_finished.emit(extracted_text_for_signal)
-                return
-
-            self.status_update.emit("Taking screenshot...")
-            if not pillow_available:
-                 raise ImportError("Pillow library is required for screenshots.")
+            # 1. Take Screenshot
             screenshot = ImageGrab.grab()
-            # Convert PIL Image to NumPy array for EasyOCR
+            
+            # 2. Convert to format EasyOCR needs (NumPy array)
             screenshot_np = np.array(screenshot)
-            self.status_update.emit("Performing OCR...")
+            
+            # 3. Initialize OCR if needed
+            if not self._initialize_ocr_reader():
+                self.screenshot_processing_finished.emit("[Error: OCR Init Failed]")
+                return None
 
-            # Use paragraph=False, might be better for code structure
-            ocr_results = self.ocr_reader.readtext(screenshot_np, detail=0, paragraph=False)
-
-            if ocr_results:
-                # Join lines recognized separately
-                extracted_text = "\n".join(ocr_results).strip()
-                if extracted_text:
-                    self.status_update.emit(f"Extracted text, processing...")
-                    print(f"--- OCR Result ---\n{extracted_text}\n------------------")
-                    extracted_text_for_signal = extracted_text # Update status for finish signal
-                    # --- Enqueue the extracted text as a standard TEXT_QUERY ---
-                    # The 'processing_screenshot_text' flag in run() loop is already True
-                    # because this task (SCREENSHOT_EXTRACT_TEXT_QUERY) set it.
-                    # That flag will be used when _handle_text_query processes this queued item.
-                    self.query_queue.put((TEXT_QUERY, extracted_text))
-                else:
-                    extracted_text_for_signal = "[No Text Found]"
-                    self.status_update.emit("No text found in screenshot.")
-                    # Maybe emit empty answer for 'other' source? Or just status update?
-                    # self.answer_ready.emit("(No text was detected in the screenshot.)", 'other')
+            # 4. Perform OCR
+            self.status_update.emit("Extracting text from image...")
+            # easyocr returns list of tuples: (bbox, text, prob)
+            results = self.ocr_reader.readtext(screenshot_np)
+            
+            # 5. Combine extracted text
+            extracted_text = "\n".join([res[1] for res in results])
+            
+            if extracted_text.strip():
+                # Add a prompt to clarify it's code/context from screen
+                formatted_query = f"I am currently looking at this code/text on my screen:\n```\n{extracted_text}\n```\nBased on this context, what can you tell me?"
+                self.status_update.emit("Sending screenshot text to Gemini...")
+                # Put the formatted query back in the queue as text
+                self.queue.put(("text", formatted_query, True))
+                self.screenshot_processing_finished.emit(extracted_text)
+                return extracted_text
             else:
-                extracted_text_for_signal = "[No Text Found]"
                 self.status_update.emit("No text found in screenshot.")
-                # self.answer_ready.emit("(No text was detected in the screenshot.)", 'other')
-
-        except ImportError as ie:
-             error_msg = f"Import Error: {ie}"
-             extracted_text_for_signal = f"[Error: {ie}]"
-             self.status_update.emit(error_msg)
-             # self.answer_ready.emit(f"⚠️ {error_msg}", 'other')
-             print(error_msg)
+                self.screenshot_processing_finished.emit("[No text found in screenshot]")
+                return None
+                
         except Exception as e:
             error_msg = f"Screenshot/OCR Error: {str(e)}"
-            extracted_text_for_signal = f"[Error: {e}]"
             self.status_update.emit(error_msg)
-            # self.answer_ready.emit(f"⚠️ {error_msg}", 'other')
-            print(f"Error in _handle_screenshot_ocr_request: {e}")
-            import traceback
-            traceback.print_exc()
-        finally:
-            # Signal UI that OCR step is done and provide the text/status
-            # This signal is separate from the answer_ready signal
-            self.screenshot_processing_finished.emit(extracted_text_for_signal)
-
-    def stop(self):
-        """Signals the thread to stop processing."""
-        print("Stopping GeminiProcessor...")
-        self.is_running = False
-        # Put None on the queue to unblock the get() call in the run loop
-        self.query_queue.put((None, None))
-        print("GeminiProcessor stop signal sent.")
+            print(error_msg)
+            self.screenshot_processing_finished.emit(f"[Error: {error_msg}]")
+            return None
 
     def get_history(self):
-        """Returns the conversation history."""
         return self.conversation_history
 
     def clear_history(self):
-        """Clears the conversation history and restarts the chat session."""
         self.conversation_history = []
-        print("Clearing history and restarting Gemini chat session...")
-        # Re-initialize the chat session with the system prompt
-        # Ensure API key is still valid before trying to restart
-        if self.api_key and "YOUR_API_KEY" not in self.api_key:
-            self._setup_gemini()
-        else:
-             self.status_update.emit("Cannot restart chat: API Key invalid.")
-             print("Cannot restart chat: API Key invalid.")
+        if self.model:
+             self.chat_session = self.model.start_chat(history=[])
+        self.status_update.emit("History Cleared")
+
+    def stop(self):
+        print("Stopping GeminiProcessor...")
+        self.is_running = False
+        self.queue.put(("stop", None))
+

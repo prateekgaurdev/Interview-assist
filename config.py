@@ -7,18 +7,19 @@ load_dotenv()
 class Config:
     # Audio Settings
     AUDIO_DEVICE_ID = None  # Let sounddevice auto-select
-    SAMPLE_RATE = 44100
-    CHANNELS = 2
-    CHUNK_DURATION_MS = 300
+    SAMPLE_RATE = 16000
+    CHANNELS = 1
+    CHUNK_DURATION_MS = 100
     CHUNK_SIZE = int(SAMPLE_RATE * CHUNK_DURATION_MS / 1000)
-    AMPLITUDE_THRESHOLD = 0.01  # Increase if stopping immediately
-    SILENCE_THRESHOLD = 1.2      # Longer silence before stopping
-    MIN_SPEECH_LENGTH = 1.0      # Require longer minimum speech
+    AMPLITUDE_THRESHOLD = 0.04  # Increased to 0.04 to safely ignore 1-3% background noise
+    SILENCE_THRESHOLD = 2.0      # Silence duration to consider speech finished
+    MIN_SPEECH_LENGTH = 0.3      # Minimum length of valid speech
 
     # Gemini Settings
     # Use API Key from environment variable or secure storage in production
     API_KEY = os.environ.get('GEMINI_API_KEY', 'YOUR_API_KEY') # Loaded securely from .env
-    GEMINI_MODEL = "models/gemini-1.5-flash" # Model for text generation
+    # Live API WebSocket model
+    GEMINI_MODEL = "gemini-3.1-flash-live-preview"
     MAX_OUTPUT_TOKENS = 1024
     TEMPERATURE = 0.3
 
